@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Quiz</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top"><div class="top-in">
+  <div class="logo">🎯</div>
+  <div class="brand">Quiz<small>4 题库 · 2285 题 · 研发工具必测 · 纯离线</small></div>
+  <nav class="top-nav">
+    <button data-nav="home">🏠 首页</button>
+    <button data-nav="errors">❌ 错题本</button>
+    <button data-nav="history">📜 历史</button>
+  </nav>
+</div></header>
+<div class="wrap">
+
+<div id="banner" class="banner"></div>
+
+<section id="view-home" class="view show"></section>
+<section id="view-setup" class="view"></section>
+<section id="view-exam" class="view"></section>
+<section id="view-result" class="view"></section>
+<section id="view-errors" class="view"></section>
+<section id="view-history" class="view"></section>
+
+</div>
+<script src="data.js"></script>
+
+<script>
+'use strict';
+/* ============ 数据 ============ */
+const Q = window.QBANK_DATA;
+const TYPE_NAME = { single: '单选题', multi: '多选题', judge: '判断题' };
+const BANK_NAME = { '研发工具':'研发工具题库', '测试岗':'测试岗题库', '应用开发岗':'应用开发岗题库', '运维岗':'运维岗题库' };
+const KEY_STR = ['A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P'];
+const LS_STORE = 'dev_exam_assistant_v1';
+const LS_SESSION = 'dev_exam_mock_v1';
+const banks = [];
+{ const seen = new Set(); for (const q of Q) if (!seen.has(q.bank)) { seen.add(q.bank); banks.push(q.bank); } }
+
+/* ============ 工具 ============ */
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function fmtQ(s){ return esc(s).replace(/\n/g,'<br>'); }
+function shuffle(a){ a = a.slice(); for(let i=a.length-1;i>0;i--){ const j=(Math.random()*(i+1))|0; [a[i],a[j]]=[a[j],a[i]]; } return a; }
+function sameSet(a,b){ if(a.length!==b.length) return false; const s=new Set(a); return b.every(x=>s.has(x)); }
+function fmtClock(s){ s=Math.max(0,Math.round(s)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
+function clampInt(v, lo, hi, dft){ v=parseInt(v); if(isNaN(v)||v<lo) v=lo; if(v>hi) v=hi; return isNaN(parseInt(v))?dft:v; }
+function ansStr(q){
+  if(q.type==='judge') return q.answer?'正确':'错误';
+  return (Array.isArray(q.answer)?q.answer:[q.answer]).map(i=>KEY_STR[i]+'. '+q.options[i]).join('；');
+}
+function bankTag(q, must){
+  const name=BANK_NAME[q.bank]||q.bank;
+  return '<span class="banktag'+(must?' must':'')+'">'+esc(name)+(must?' · 必测':'')+'</span>';
+}
+function storeLoad(){ try{ const o=JSON.parse(localStorage.getItem(LS_STORE)||'{}'); return { errors:new Set(o.errors||[]), history:o.history||[] }; }catch(e){ return { errors:new Set(), history:[] }; } }
+let STORE = storeLoad();
+function storeSave(){ localStorage.setItem(LS_STORE, JSON.stringify({ errors:[...STORE.errors], history:STORE.history })); }
+function flash(msg){ const f=$('#flash'); f.textContent=msg; f.classList.add('show'); clearTimeout(f._t); f._t=setTimeout(()=>f.classList.remove('show'),2600); }
+function todayStr(){ const d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0'); }
+
+/* ============ 会话状态 ============ */
+let S = null;       // {mode,title,items:[{qi,ans,graded,ok,must}],pos,cfg,timerEnd,timerId,startTs,weights,pass}
+let timerInt = null;
+
+/* ============ 视图切换 ============ */
+function view(name){
+  $$('.view').forEach(v=>v.classList.remove('show'));
+  $('#view-'+name).classList.add('show');
+  $$('.top-nav button').forEach(b=>b.classList.toggle('active', b.dataset.nav===name));
+  window.scrollTo(0,0);
+}
+
+/* ============ 首页 ============ */
+function renderHome(){
+  const by=t=>Q.filter(x=>x.type===t).length;
+  let h='';
+  h+='<h2 class="sec">选择考试模式 <span class="badge">共 '+Q.length+' 道题 · 4 个题库已加载</span></h2>';
+  h+='<div class="mode-grid">';
+  h+='<div class="mode-card" onclick="goSetup(\'practice\')"><div class="ic">✍️</div><h3>练习测试</h3><p>选择题型、题库范围与题数，逐题即时反馈答案与解析，做错的自动收入错题本。</p></div>';
+  h+='<div class="mode-card" onclick="goSetup(\'bank\')"><div class="ic">📚</div><h3>题库测试</h3><p>按 4 个题库专项练习：研发工具 / 测试岗 / 应用开发岗 / 运维岗，可自定题数。</p></div>';
+  h+='<div class="mode-card" onclick="goSetup(\'mock\')"><div class="ic">⏱️</div><h3>模拟考试</h3><p>30 单选 + 10 多选 + 10 判断，研发工具题库必测、其余随机补足，80 分通过，支持中断恢复。</p></div>';
+  h+='</div>';
+  h+='<div class="card" style="margin-top:14px"><h3 style="margin-bottom:12px">📊 题库概览</h3><div class="stat-row">';
+  h+='<div class="stat"><b>'+Q.length+'</b><span>总题量</span></div>';
+  h+='<div class="stat"><b>'+by('single')+'</b><span>单选题</span></div>';
+  h+='<div class="stat"><b>'+by('multi')+'</b><span>多选题</span></div>';
+  h+='<div class="stat"><b>'+by('judge')+'</b><span>判断题</span></div>';
+  h+='<div class="stat"><b>'+banks.length+'</b><span>题库数</span></div>';
+  h+='<div class="stat"><b>'+STORE.errors.size+'</b><span>错题数</span></div>';
+  h+='</div>';
+  h+='<div class="bank-grid" style="margin-top:14px">';
+  banks.forEach(b=>{
+    const n=Q.filter(x=>x.bank===b).length;
+    const s=Q.filter(x=>x.bank===b&&x.type==='single').length;
+    const m=Q.filter(x=>x.bank===b&&x.type==='multi').length;
+    const j=Q.filter(x=>x.bank===b&&x.type==='judge').length;
+    h+='<div class="bank-card" onclick="goSetup(\'bank\');pickBank(\''+b+'\')"><div class="bc-name">'+esc(BANK_NAME[b]||b)+(b==='研发工具'?'<span class="must-badge">必测</span>':'')+'</div>';
+    h+='<div class="bc-nums">共 '+n+' 题：单选 '+s+' · 多选 '+m+(j?' · 判断 '+j:'')+'</div></div>';
+  });
+  h+='</div></div>';
+  $('#view-home').innerHTML=h;
+  // 恢复未完成模拟考试
+  const sess=loadSession();
+  const bn=$('#banner');
+  if(sess && S===null && sess.remain>0){
+    bn.innerHTML='<b>⏸️ 有一场未完成的模拟考试（剩余 '+fmtClock(sess.remain)+'），可继续作答。</b><button class="btn btn-pri" style="padding:8px 16px;font-size:13px" onclick="resumeMock()">继续考试</button><button class="btn btn-ghost" style="padding:8px 16px;font-size:13px" onclick="discardMock()">放弃</button>';
+    bn.classList.add('show');
+  } else bn.classList.remove('show');
+}
+
+/* ============ 配置页 ============ */
+let cfg = {
+  practice:{types:['single','multi','judge'],count:20,bank:'all'},
+  bank:{bank:null,count:null},
+  mock:{ns:30,nm:10,nj:10,mustS:10,mustM:5,minutes:45,wS:2,wM:3,wJ:1,pass:80}
+};
+
+function goSetup(mode){
+  cfg._mode=mode;
+  const c=cfg[mode];
+  const T={practice:'✍️ 练习测试',bank:'📚 题库测试',mock:'⏱️ 模拟考试'}[mode];
+  let h='<h2 class="sec">'+T+' <span class="badge">配置</span></h2>';
+  h+='<div class="card setup-grid">';
+  if(mode==='practice'){
+    h+='<div class="full"><label class="lbl">题型选择（可多选）</label><div class="chips" id="type-chips">';
+    h+=['single','multi','judge'].map(t=>'<div class="chip '+(c.types.includes(t)?'on':'')+'" data-t="'+t+'" onclick="toggleType(this)">'+TYPE_NAME[t]+'</div>').join('');
+    h+='</div></div>';
+    h+='<div class="full"><label class="lbl">题库范围</label><div class="chips" id="bank-chips">';
+    h+='<div class="chip '+(c.bank==='all'?'on':'')+'" data-b="all" onclick="pickBankChip(this)">全部题库</div>';
+    h+=banks.map(b=>'<div class="chip '+(c.bank===b?'on':'')+'" data-b="'+b+'" onclick="pickBankChip(this)">'+esc(BANK_NAME[b]||b)+(b==='研发工具'?'（必测）':'')+'</div>').join('');
+    h+='</div></div>';
+    h+='<div><label class="lbl">出题数量</label><input class="num" type="number" id="cfg-count" min="1" value="'+c.count+'"></div>';
+    h+='<div style="display:flex;align-items:flex-end"><button class="btn btn-pri btn-lg" onclick="startPractice()">🚀 开始练习</button></div>';
+    h+='<div class="full hint">💡 练习模式下答完即判：单选/判断点击选项直接判定，多选勾选后点「确认答案」。做错的题目会自动加入错题本。</div>';
+  } else if(mode==='bank'){
+    h+='<div class="full"><label class="lbl">选择题库</label><div class="bank-grid">';
+    h+=banks.map(b=>{
+      const n=Q.filter(x=>x.bank===b).length;
+      const s=Q.filter(x=>x.bank===b&&x.type==='single').length;
+      const m=Q.filter(x=>x.bank===b&&x.type==='multi').length;
+      const j=Q.filter(x=>x.bank===b&&x.type==='judge').length;
+      return '<div class="bank-card '+(c.bank===b?'on':'')+'" data-b="'+b+'" onclick="pickBank(this)"><div class="bc-name">'+esc(BANK_NAME[b]||b)+(b==='研发工具'?'<span class="must-badge">必测</span>':'')+'</div><div class="bc-nums">共 '+n+' 题：单选 '+s+' · 多选 '+m+(j?' · 判断 '+j:'')+'</div></div>';
+    }).join('');
+    h+='</div></div>';
+    h+='<div><label class="lbl">出题数量（留空 = 该题库全部）</label><input class="num" type="number" id="cfg-count" min="1" placeholder="全部"></div>';
+    h+='<div style="display:flex;align-items:flex-end"><button class="btn btn-pri btn-lg" onclick="startBank()">🚀 开始测试</button></div>';
+    h+='<div class="full hint" id="bk-hint">请先选择题库。</div>';
+  } else {
+    h+='<div class="full"><label class="lbl">题量构成（默认 30 单选 + 10 多选 + 10 判断）</label><div class="num-row">';
+    h+='<label>单选</label><input class="num" type="number" id="cfg-ns" min="0" value="'+c.ns+'">';
+    h+='<label>多选</label><input class="num" type="number" id="cfg-nm" min="0" value="'+c.nm+'">';
+    h+='<label>判断</label><input class="num" type="number" id="cfg-nj" min="0" value="'+c.nj+'"></div></div>';
+    h+='<div class="full"><label class="lbl">研发工具题库必测题数（其余从 测试岗/应用开发岗/运维岗 随机补足）</label><div class="num-row">';
+    h+='<label>必测单选</label><input class="num" type="number" id="cfg-musts" min="0" max="95" value="'+c.mustS+'">';
+    h+='<label>必测多选</label><input class="num" type="number" id="cfg-mustm" min="0" max="48" value="'+c.mustM+'"></div>';
+    h+='<div class="hint">研发工具题库只有单选/多选，判断题全部从其他题库抽取；研发工具单选池 95 题、多选池 48 题。</div></div>';
+    h+='<div><label class="lbl">考试时长（分钟）</label><input class="num" type="number" id="cfg-min" min="1" max="180" value="'+c.minutes+'"></div>';
+    h+='<div><label class="lbl">及格分</label><input class="num" type="number" id="cfg-pass" min="0" max="150" value="'+c.pass+'"></div>';
+    h+='<div class="full"><label class="lbl">每题分值（默认 单选 2 · 多选 3 · 判断 1，合计满分 100）</label><div class="num-row">';
+    h+='<label>单选</label><input class="num" type="number" id="cfg-ws" min="0" value="'+c.wS+'">';
+    h+='<label>多选</label><input class="num" type="number" id="cfg-wm" min="0" value="'+c.wM+'">';
+    h+='<label>判断</label><input class="num" type="number" id="cfg-wj" min="0" value="'+c.wJ+'"></div></div>';
+    h+='<div class="full"><button class="btn btn-pri btn-lg" onclick="startMock()">🚀 开始模拟考试</button></div>';
+    h+='<div class="full hint">⏱️ 模拟考试支持中断：中途关闭页面可随时回来继续；倒计时结束后自动交卷。交卷后所有错题统一收入错题本，成绩按题量与分值加权计算。</div>';
+  }
+  h+='</div>';
+  $('#view-setup').innerHTML=h;
+  view('setup');
+}
+function toggleType(el){
+  el.classList.toggle('on');
+  cfg.practice.types=$$('#type-chips .chip.on').map(x=>x.dataset.t);
+}
+function pickBankChip(el){
+  const c=cfg.practice;
+  c.bank=c.bank===el.dataset.b?'all':el.dataset.b;
+  $$('#bank-chips .chip').forEach(x=>x.classList.toggle('on', x.dataset.b===c.bank));
+}
+function pickBank(el){
+  const c=cfg.bank;
+  if(!el){ c.bank=null; return; }
+  c.bank=c.bank===el.dataset.b?null:el.dataset.b;
+  $$('#view-setup .bank-card').forEach(x=>x.classList.toggle('on', x.dataset.b===c.bank));
+  const n=c.bank?Q.filter(x=>x.bank===c.bank).length:0;
+  $('#bk-hint').textContent=c.bank?('已选「'+(BANK_NAME[c.bank]||c.bank)+'」，共 '+n+' 题'):'请先选择题库。';
+}
+
+/* ============ 抽题 ============ */
+function pickQuestions(mode){
+  const c=cfg[mode];
+  if(mode==='practice'){
+    const types=c.types.length?c.types:['single'];
+    cfg.practice.types=types;
+    let pool=Q.filter(x=>types.includes(x.type));
+    if(c.bank!=='all') pool=pool.filter(x=>x.bank===c.bank);
+    const n=clampInt($('#cfg-count').value,1,pool.length,Math.min(20,pool.length)||1);
+    cfg.practice.count=n;
+    return shuffle(pool).slice(0,n).map(q=>({qi:Q.indexOf(q),q}));
+  }
+  if(mode==='bank'){
+    const bk=c.bank; if(!bk) return [];
+    let pool=Q.filter(x=>x.bank===bk);
+    const raw=$('#cfg-count').value;
+    const n=raw?clampInt(raw,1,pool.length,pool.length):pool.length;
+    return shuffle(pool).slice(0,n).map(q=>({qi:Q.indexOf(q),q}));
+  }
+  // mock：研发工具必测 + 其他题库随机补足，按题干去重
+  const warn=[];
+  const rdS=Q.filter(x=>x.bank==='研发工具'&&x.type==='single');
+  const rdM=Q.filter(x=>x.bank==='研发工具'&&x.type==='multi');
+  const otS=Q.filter(x=>x.bank!=='研发工具'&&x.type==='single');
+  const otM=Q.filter(x=>x.bank!=='研发工具'&&x.type==='multi');
+  const otJ=Q.filter(x=>x.type==='judge');
+  const ns=clampInt($('#cfg-ns').value,0,otS.length+rdS.length,c.ns);
+  const nm=clampInt($('#cfg-nm').value,0,otM.length+rdM.length,c.nm);
+  const nj=clampInt($('#cfg-nj').value,0,otJ.length,c.nj);
+  if(ns<parseInt($('#cfg-ns').value)) warn.push('单选池不足，实际组 '+ns+' 题');
+  if(nm<parseInt($('#cfg-nm').value)) warn.push('多选池不足，实际组 '+nm+' 题');
+  if(nj<parseInt($('#cfg-nj').value)) warn.push('判断池不足，实际组 '+nj+' 题');
+  const mustS=Math.min(clampInt($('#cfg-musts').value,0,rdS.length,c.mustS), ns);
+  const mustM=Math.min(clampInt($('#cfg-mustm').value,0,rdM.length,c.mustM), nm);
+  if(mustS<parseInt($('#cfg-musts').value)) warn.push('研发工具单选池仅 '+rdS.length+' 题，必测单选按上限抽取');
+  if(mustM<parseInt($('#cfg-mustm').value)) warn.push('研发工具多选池仅 '+rdM.length+' 题，必测多选按上限抽取');
+  const pick=(pool,n,seen)=>{
+    const out=[]; const s=new Set(seen);
+    for(const q of shuffle(pool)){
+      if(out.length>=n) break;
+      if(s.has(q.q)) continue;
+      s.add(q.q); out.push(q);
+    }
+    return out;
+  };
+  const seenS=new Set();
+  const mandS=pick(rdS,mustS,[]);
+  mandS.forEach(q=>seenS.add(q.q));
+  const restS=pick(otS,ns-mustS,seenS);
+  const seenM=new Set();
+  const mandM=pick(rdM,mustM,[]);
+  mandM.forEach(q=>seenM.add(q.q));
+  const restM=pick(otM,nm-mustM,seenM);
+  const seenJ=new Set();
+  const restJ=pick(otJ,nj,seenJ);
+  const out=[...mandS.map(q=>({q,must:true})),...restS.map(q=>({q,must:false})),
+             ...mandM.map(q=>({q,must:true})),...restM.map(q=>({q,must:false})),
+             ...restJ.map(q=>({q,must:false}))];
+  cfg.mock.ns=ns; cfg.mock.nm=nm; cfg.mock.nj=nj; cfg.mock.mustS=mustS; cfg.mock.mustM=mustM;
+  if(out.length!==ns+nm+nj) warn.push('最终组卷 '+out.length+' 题（题库去重后不足，已按可用题量组卷）');
+  cfg._mockWarn=warn;
+  return shuffle(out).map(x=>({qi:Q.indexOf(x.q),q:x.q,must:x.must}));
+}
+
+/* ============ 开始考试 ============ */
+function startPractice(){
+  if(!cfg.practice.types.length) return flash('请至少选择一种题型');
+  const items=pickQuestions('practice');
+  if(!items.length) return flash('该题库范围内没有题目，请调整配置');
+  beginSession({mode:'practice', title:'练习测试', items, timerEnd:0});
+}
+function startBank(){
+  if(!cfg.bank.bank) return flash('请先选择题库');
+  const items=pickQuestions('bank');
+  beginSession({mode:'bank', title:'题库测试 · '+(BANK_NAME[cfg.bank.bank]||cfg.bank.bank), items, timerEnd:0});
+}
+function startMock(){
+  const items=pickQuestions('mock');
+  if(!items.length) return flash('题量配置为 0 或题库不足，无法开考');
+  const min=parseInt($('#cfg-min').value)||45;
+  const pass=parseInt($('#cfg-pass').value)||80;
+  const wS=parseInt($('#cfg-ws').value)||2, wM=parseInt($('#cfg-wm').value)||3, wJ=parseInt($('#cfg-wj').value)||1;
+  cfg.mock.minutes=min; cfg.mock.pass=pass; cfg.mock.wS=wS; cfg.mock.wM=wM; cfg.mock.wJ=wJ;
+  beginSession({mode:'mock', title:'模拟考试', items, timerEnd:Date.now()+min*60000, weights:{single:wS,multi:wM,judge:wJ}, pass});
+  if(cfg._mockWarn&&cfg._mockWarn.length){ setTimeout(()=>flash(cfg._mockWarn.join('；')),300); }
+}
+function beginSession(o){
+  S={mode:o.mode,title:o.title,items:o.items.map(x=>({qi:x.qi,ans:null,graded:false,ok:false,must:!!x.must})),pos:0,timerEnd:o.timerEnd,startTs:Date.now(),checked:false,weights:o.weights||null,pass:o.pass||null};
+  clearInterval(timerInt); timerInt=null;
+  if(S.mode==='mock') saveSession();
+  renderExam();
+  view('exam');
+  if(S.timerEnd){ startTimer(); }
+}
+
+/* ============ 考试视图 ============ */
+function startTimer(){
+  clearInterval(timerInt);
+  timerInt=setInterval(()=>{
+    const t=$('#timer');
+    if(!t) return;
+    const remain=Math.round((S.timerEnd-Date.now())/1000);
+    if(remain<=0){ t.textContent='00:00'; finishExam(true); return; }
+    t.textContent=fmtClock(remain);
+    t.classList.toggle('warn', remain<300);
+    S._remain=remain;
+    if(S.mode==='mock' && remain%10===0) saveSession();
+  },1000);
+}
+function renderExam(){
+  if(!S) return;
+  const it=S.items[S.pos], q=Q[it.qi];
+  const total=S.items.length;
+  const answered=S.items.filter(x=>x.ans!==null).length;
+  const grid=S.mode==='mock'?'<div class="pad" style="margin-top:14px"><div class="pad-t"><span>答题卡</span><span>已答 '+answered+' / '+total+'</span></div><div class="pad-g">'+S.items.map((x,i)=>{
+    const cls=(x.ans!==null?'answered ':'')+(i===S.pos?'cur':'');
+    return '<button class="'+cls+'" onclick="jumpTo('+i+')">'+(i+1)+'</button>';
+  }).join('')+'</div><div class="pad-legend"><span><i class="dot" style="background:#e8f7ee;border:1px solid #15803d"></i>已答</span><span><i class="dot" style="background:#fff;border:1px solid #d9e2ee"></i>未答</span><span><i class="dot" style="background:var(--pri)"></i>当前</span></div></div>':'';
+  let h='<div class="exam-head"><span class="timer" style="background:transparent;color:var(--pri)">'+esc(S.title)+'</span>';
+  h+='<span class="badge" style="font-size:12px;font-weight:600;color:var(--pri);background:#e3eefb;border:1px solid #c8dff7;padding:3px 10px;border-radius:20px">第 '+((S.pos+1))+' / '+total+' 题</span>';
+  if(S.timerEnd) h+='<span id="timer" class="timer">'+fmtClock((S.timerEnd-Date.now())/1000)+'</span>';
+  h+='<div class="prog"><i style="width:'+(answered/total*100)+'%"></i></div></div>';
+  h+='<div class="card q-card"><div class="q-top"><span class="q-no">'+(S.pos+1)+'</span><span class="q-type '+q.type+'">'+TYPE_NAME[q.type]+'</span>'+bankTag(q, it.must);
+  h+='</div><div class="q-text">'+fmtQ(q.q)+'</div><div class="opts'+(it.graded?' graded':'')+'" id="opts">';
+  const optCls=(v)=>{
+    if(!it.graded) return (it.ans!==null && (Array.isArray(it.ans)?it.ans.includes(v):it.ans===v))?' sel':'';
+    const isAns=(q.type==='judge')?(v===q.answer):(Array.isArray(q.answer)?q.answer.includes(v):v===q.answer);
+    const isPick=(Array.isArray(it.ans)?it.ans.includes(v):v===it.ans);
+    if(isAns) return ' right';
+    if(isPick) return ' wrong';
+    return ' dim';
+  };
+  if(q.type==='judge'){
+    [true,false].forEach(v=>{
+      h+='<div class="opt'+optCls(v)+'" data-val="'+v+'" onclick="onPick(this)"><span class="key">'+(v?'✔':'✘')+'</span><span class="txt">'+(v?'正确':'错误')+'</span></div>';
+    });
+  } else {
+    q.options.forEach((o,i)=>{
+      h+='<div class="opt'+optCls(i)+'" data-val="'+i+'" onclick="onPick(this)"><span class="key">'+KEY_STR[i]+'</span><span class="txt">'+fmtQ(o)+'</span></div>';
+    });
+  }
+  h+='</div>';
+  if(it.graded){
+    h+='<div class="verdict show '+(it.ok?'ok':'no')+'">'+(it.ok?'✔ 回答正确':'✘ 回答错误')+'</div>';
+    h+='<div class="explain show"><b>正确答案：</b>'+esc(ansStr(q))+(q.explain?'<br><b>解析：</b>'+fmtQ(q.explain):'')+'</div>';
+  } else {
+    h+='<div class="verdict" id="verdict"></div><div class="explain" id="explain"></div>';
+  }
+  h+='<div class="exam-foot"><div class="btns">';
+  h+='<button class="btn btn-ghost" onclick="jumpTo('+(S.pos-1)+')" '+(S.pos===0?'disabled':'')+'>◀ 上一题</button>';
+  if(S.mode==='mock'){
+    h+='<button class="btn btn-ghost" onclick="jumpTo('+(S.pos+1)+')" '+(S.pos===total-1?'disabled':'')+'>下一题 ▶</button>';
+    h+='<button class="btn btn-danger" onclick="finishExam(false)">📤 交卷</button>';
+  } else if(it.graded){
+    h+=(S.pos===total-1)?'<button class="btn btn-pri" onclick="finishExam(true)">📊 查看结果</button>':'<button class="btn btn-pri" onclick="jumpTo('+(S.pos+1)+')">下一题 ▶</button>';
+  } else {
+    if(q.type==='multi') h+='<button class="btn btn-pri" id="confirm-btn" onclick="confirmMulti()">✅ 确认答案</button>';
+    h+='<button class="btn btn-ghost" onclick="skipQ()">跳过</button>';
+  }
+  h+='</div></div></div>'+grid;
+  $('#view-exam').innerHTML=h;
+}
+function onPick(el){
+  if(!S) return;
+  const it=S.items[S.pos], q=Q[it.qi];
+  const val=el.dataset.val==='true'?true:(el.dataset.val==='false'?false:parseInt(el.dataset.val));
+  if(S.mode==='mock'){
+    if(q.type==='multi'){
+      if(it.ans===null) it.ans=[];
+      const p=it.ans.indexOf(val);
+      if(p>=0) it.ans.splice(p,1); else it.ans.push(val);
+      if(!it.ans.length) it.ans=null;
+      renderExam();
+      if(S.timerEnd){ const t=$('#timer'); if(t) t.textContent=fmtClock((S.timerEnd-Date.now())/1000); }
+      saveSession();
+    } else {
+      it.ans=val;
+      renderExam();
+      if(S.timerEnd){ const t=$('#timer'); if(t) t.textContent=fmtClock((S.timerEnd-Date.now())/1000); }
+      saveSession();
+    }
+    return;
+  }
+  if(it.graded) return;
+  if(q.type==='multi'){ // 练习多选：勾选切换，不判定
+    const idx=val;
+    if(it.ans===null) it.ans=[];
+    const arr=it.ans;
+    const p=arr.indexOf(idx);
+    if(p>=0) arr.splice(p,1); else arr.push(idx);
+    el.classList.toggle('sel');
+    $('#confirm-btn').disabled=arr.length===0;
+    return;
+  }
+  // 练习单选/判断：即时判定
+  it.ans=val;
+  it.graded=true;
+  it.ok=(val===q.answer);
+  if(!it.ok && S.mode!=='review') recordError(it.qi);
+  renderExam();
+}
+function confirmMulti(){
+  const it=S.items[S.pos], q=Q[it.qi];
+  if(!it.ans || !it.ans.length) return flash('请先选择答案');
+  it.graded=true;
+  it.ok=sameSet(it.ans, q.answer);
+  if(!it.ok && S.mode!=='review') recordError(it.qi);
+  renderExam();
+}
+function skipQ(){ jumpTo(S.pos+1); }
+function jumpTo(i){
+  if(!S) return;
+  if(i<0||i>=S.items.length) return;
+  S.pos=i;
+  renderExam();
+  if(S.mode==='mock') saveSession();
+}
+function recordError(qi){
+  if(S.mode==='review') return;
+  STORE.errors.add(qi);
+  storeSave();
+}
+
+/* ============ 交卷 ============ */
+function finishExam(auto){
+  if(!S) return;
+  if(S.mode==='mock'){
+    const unanswered=S.items.filter(x=>x.ans===null).length;
+    if(!auto && unanswered>0){ if(!confirm('还有 '+unanswered+' 道题未作答，确定交卷？')) return; }
+  } else {
+    const unanswered=S.items.filter(x=>!x.graded).length;
+    if(!auto && unanswered>0){ if(!confirm('还有 '+unanswered+' 道题未作答（将不计分），确定结束？')) return; }
+  }
+  // 判分
+  let correct=0, wrong=0, skipped=0;
+  const wrongList=[];
+  S.items.forEach(it=>{
+    const q=Q[it.qi];
+    if(S.mode==='mock'){
+      if(it.ans===null){ skipped++; it.graded=true; it.ok=false; return; }
+      it.ok=(q.type==='multi')?sameSet(it.ans,q.answer):(it.ans===q.answer);
+      it.graded=true;
+    }
+    if(it.ok) correct++;
+    else if(it.graded){ wrong++; wrongList.push(it.qi); recordError(it.qi); }
+    else skipped++;
+  });
+  // 重做错题模式：答对的自动移出错题本
+  if(S.mode==='review'){
+    let removed=0;
+    S.items.forEach(it=>{ if(it.ok && STORE.errors.has(it.qi)){ STORE.errors.delete(it.qi); removed++; } });
+    storeSave();
+    S._removed=removed;
+    if(removed>0) flash('✔ '+removed+' 道题已从错题本移除');
+  }
+  const W=S.weights||{single:2,multi:3,judge:1};
+  let score=0, full=0;
+  S.items.forEach(it=>{ const q=Q[it.qi]; full+=W[q.type]||0; if(it.ok) score+=W[q.type]||0; });
+  const duration=Math.round((Date.now()-S.startTs)/1000);
+  const rec={ ts:todayStr(), mode:S.mode, title:S.title, total:S.items.length, correct, wrong, skipped,
+              percent: S.items.length?Math.round(correct/S.items.length*100):0,
+              duration, wrongList, removed:S._removed||0, score, full,
+              passed:(S.mode==='mock')?(score>=(S.pass||80)):null, pass:(S.mode==='mock')?(S.pass||80):null,
+              weights:W, mockCfg:(S.mode==='mock')?{ns:cfg.mock.ns,nm:cfg.mock.nm,nj:cfg.mock.nj,mustS:cfg.mock.mustS,mustM:cfg.mock.mustM,minutes:cfg.mock.minutes,pass:cfg.mock.pass,wS:cfg.mock.wS,wM:cfg.mock.wM,wJ:cfg.mock.wJ}:null,
+              bank:(S.mode==='bank')?cfg.bank.bank:null };
+  STORE.history.unshift(rec);
+  if(STORE.history.length>200) STORE.history.length=200;
+  storeSave();
+  if(S.mode==='mock') clearSession();
+  clearInterval(timerInt); timerInt=null;
+  S._result=rec;
+  renderResult(rec);
+  view('result');
+  S=null;
+}
+
+/* ============ 结果页 ============ */
+function renderResult(r){
+  let h='<div class="card result-hero"><div class="ring" style="--p:'+r.percent+'"><div class="in"><b>'+r.percent+'%</b><span>正确率</span></div></div>';
+  if(r.mode==='mock'){
+    h+='<div class="score-big">'+r.score+' <small>/ '+r.full+' 分</small></div>';
+    h+='<div class="pass-badge '+(r.passed?'ok':'no')+'">'+(r.passed?'✅ 通过（'+r.pass+' 分及格）':'❌ 未通过（'+r.pass+' 分及格）')+'</div>';
+  } else {
+    h+='<div class="score-big">'+r.score+' <small>/ '+r.full+' 分</small></div>';
+  }
+  h+='<h3>'+esc(r.title)+' · '+todayStr()+'</h3>';
+  h+='<div style="margin-top:18px;display:flex;gap:12px;justify-content:center;flex-wrap:wrap">';
+  h+='<button class="btn btn-pri" onclick="retrySame()">🔄 再考一次</button>';
+  h+='<button class="btn btn-ghost" onclick="view(\'home\');renderHome()">回到首页</button>';
+  h+=(r.wrongList.length?'<button class="btn btn-danger" onclick="retryWrong()">📖 重做本次错题</button>':'');
+  h+='</div></div>';
+  h+='<div class="card"><div class="result-stats">';
+  h+='<div class="rstat ok"><b>'+r.correct+'</b><span>答对</span></div>';
+  h+='<div class="rstat err"><b>'+r.wrong+'</b><span>答错</span></div>';
+  h+='<div class="rstat skp"><b>'+(r.skipped||0)+'</b><span>未答</span></div>';
+  h+='<div class="rstat tm"><b>'+fmtClock(r.duration)+'</b><span>用时</span></div>';
+  h+='</div></div>';
+  if(r.wrongList.length){
+    h+='<div class="card"><h3 style="margin-bottom:8px">📋 本次错题（'+r.wrongList.length+' 道，已自动收入错题本）</h3>';
+    r.wrongList.forEach(qi=>{
+      const q=Q[qi];
+      h+='<details class="review"><summary><span class="q-type '+q.type+'">'+TYPE_NAME[q.type]+'</span> '+esc(q.q)+'</summary><div class="rv-body">';
+      h+='<div class="rv-line"><span class="tag">来源</span>'+esc(BANK_NAME[q.bank]||q.bank)+'</div>';
+      h+='<div class="rv-line ok"><span class="tag">正确答案</span>'+esc(ansStr(q))+'</div>';
+      if(q.explain) h+='<div class="rv-line"><span class="tag">解析</span>'+fmtQ(q.explain)+'</div>';
+      h+='</div></details>';
+    });
+    h+='</div>';
+  }
+  h+='<div class="card" style="text-align:center"><span class="hint">成绩已保存到「历史记录」'+(r.mode==='review'&&r.removed>0?'，'+r.removed+' 道错题已移出':(r.mode==='review'?'':'，错题已自动收录'))+'</span></div>';
+  $('#view-result').innerHTML=h;
+}
+function retrySame(){
+  const last=STORE.history[0];
+  if(!last) return;
+  if(last.mode==='mock'&&last.mockCfg){ cfg.mock=Object.assign({},cfg.mock,last.mockCfg); goSetup('mock'); }
+  else if(last.mode==='bank'){ cfg.bank.bank=last.bank; goSetup('bank'); }
+  else goSetup('practice');
+}
+function retryWrong(){
+  const last=STORE.history[0];
+  if(!last||!last.wrongList.length) return;
+  const items=last.wrongList.map(qi=>({qi,q:Q[qi]}));
+  beginSession({mode:'review', title:'重做错题（'+items.length+' 题）', items, timerEnd:0});
+}
+
+/* ============ 错题本 ============ */
+function renderErrors(){
+  const list=[...STORE.errors].filter(qi=>Q[qi]);
+  let h='<h2 class="sec">❌ 错题本 <span class="badge">'+list.length+' 题</span></h2>';
+  if(!list.length){
+    h+='<div class="card"><div class="empty"><div class="big">🎉</div><p>错题本是空的，继续保持！<br>做题时答错的题目会自动收录到这里，方便集中复习。</p></div></div>';
+  } else {
+    h+='<div class="card" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center"><span class="hint" style="flex:1;margin:0">错题自动收录，可在下方单独移出或重做；全部重做后答对的题目会自动移出错题本。</span>';
+    h+='<button class="btn btn-pri" onclick="reworkAllErrors()">🔄 全部重做</button>';
+    h+='<button class="btn btn-danger" onclick="clearErrors()">🗑️ 清空错题本</button></div>';
+    list.forEach(qi=>{
+      const q=Q[qi];
+      h+='<div class="list-item"><div class="li-top"><span class="q-type '+q.type+'">'+TYPE_NAME[q.type]+'</span><div><div class="li-q">'+fmtQ(q.q)+'</div>';
+      h+='<div class="meta-line"><span style="color:var(--ok)">✔ '+esc(ansStr(q))+'</span>'+bankTag(q,false)+'</div>';
+      if(q.explain) h+='<div class="meta-line"><span style="color:var(--sub)">📝 '+fmtQ(q.explain)+'</span></div>';
+      h+='</div></div><div class="op-btns">';
+      h+='<button onclick="reworkOne('+qi+')">🔄 重做此题</button>';
+      h+='<button class="danger" onclick="removeError('+qi+')">移除</button>';
+      h+='</div></div>';
+    });
+  }
+  $('#view-errors').innerHTML=h;
+  view('errors');
+}
+function removeError(qi){ STORE.errors.delete(qi); storeSave(); renderErrors(); flash('已移出错题本'); }
+function clearErrors(){
+  if(!STORE.errors.size) return;
+  if(!confirm('确定清空全部 '+STORE.errors.size+' 道错题？')) return;
+  STORE.errors.clear(); storeSave(); renderErrors(); flash('错题本已清空');
+}
+function reworkOne(qi){
+  beginSession({mode:'review', title:'重做错题', items:[{qi,q:Q[qi]}], timerEnd:0});
+}
+function reworkAllErrors(){
+  const list=[...STORE.errors].filter(qi=>Q[qi]);
+  if(!list.length) return flash('错题本是空的');
+  const items=list.map(qi=>({qi,q:Q[qi]}));
+  beginSession({mode:'review', title:'重做错题（'+items.length+' 题）', items, timerEnd:0});
+}
+
+/* ============ 历史记录 ============ */
+function renderHistory(){
+  const list=STORE.history;
+  let h='<h2 class="sec">📜 历史记录 <span class="badge">'+list.length+' 次</span></h2>';
+  if(!list.length){
+    h+='<div class="card"><div class="empty"><div class="big">🗂️</div><p>还没有考试记录。<br>完成一次练习测试或模拟考试后，成绩会自动保存到这里。</p></div></div>';
+  } else {
+    h+='<div class="card" style="display:flex;justify-content:flex-end"><button class="btn btn-danger" onclick="clearHistory()">🗑️ 清空全部记录</button></div>';
+    list.forEach((r,i)=>{
+      const modeName={practice:'练习',bank:'题库',mock:'模拟',review:'错题重做'}[r.mode]||r.mode;
+      h+='<div class="list-item"><div class="li-top"><span class="q-type">'+modeName+'</span><div><div class="li-q">'+esc(r.title)+'</div>';
+      h+='<div class="meta-line">';
+      if(r.mode==='mock'){
+        h+='<span class="hist-score '+(r.passed?'':'no')+'">'+r.score+' / '+r.full+' 分</span><span class="pass-mini '+(r.passed?'ok':'no')+'">'+(r.passed?'通过':'未通过')+'（'+r.pass+' 分及格）</span>';
+      } else {
+        h+='<span class="hist-score '+(r.percent<60?'no':'')+'">'+r.percent+'%</span><span>'+r.score+' / '+r.full+' 分</span>';
+      }
+      h+='<span>✔ '+r.correct+' · ✘ '+r.wrong+' · – '+(r.skipped||0)+'</span><span>共 '+r.total+' 题</span><span>⏱ '+fmtClock(r.duration)+'</span><span>🕐 '+esc(r.ts)+'</span></div>';
+      if(r.wrongList.length) h+='<details class="review"><summary>本次错题 '+r.wrongList.length+' 道（展开查看）</summary><div class="rv-body">'+r.wrongList.slice(0,30).map(qi=>{
+        const q=Q[qi]; if(!q) return '';
+        return '<div class="rv-q" style="margin-bottom:8px">▪ '+esc(q.q)+'<br><span style="color:var(--ok);font-size:12.5px">✔ '+esc(ansStr(q))+'</span></div>';
+      }).join('')+(r.wrongList.length>30?'<div class="hint">… 其余 '+(r.wrongList.length-30)+' 道略</div>':'')+'</div></details>';
+      h+='</div></div><div class="op-btns" style="margin-top:4px"><button class="danger" onclick="removeHistory('+i+')">删除该条</button></div></div>';
+    });
+  }
+  $('#view-history').innerHTML=h;
+  view('history');
+}
+function removeHistory(i){ STORE.history.splice(i,1); storeSave(); renderHistory(); flash('记录已删除'); }
+function clearHistory(){
+  if(!STORE.history.length) return;
+  if(!confirm('确定清空全部 '+STORE.history.length+' 条记录？')) return;
+  STORE.history=[]; storeSave(); renderHistory(); flash('历史记录已清空');
+}
+
+/* ============ 模拟考试持久化 ============ */
+function saveSession(){
+  if(!S||S.mode!=='mock') return;
+  const remain=Math.max(0,Math.round((S.timerEnd-Date.now())/1000));
+  localStorage.setItem(LS_SESSION, JSON.stringify({
+    title:S.title, items:S.items.map(x=>x.qi), answers:S.items.map(x=>x.ans),
+    remain, startTs:S.startTs, total:S.items.length, weights:S.weights, pass:S.pass
+  }));
+}
+function loadSession(){
+  try{ const o=JSON.parse(localStorage.getItem(LS_SESSION)||'null'); return o; }catch(e){ return null; }
+}
+function clearSession(){ localStorage.removeItem(LS_SESSION); }
+function resumeMock(){
+  const sess=loadSession(); if(!sess) return;
+  const items=sess.items.map((qi,i)=>({qi, q:Q[qi], ans:sess.answers[i], graded:false, ok:false, must:false}));
+  if(items.some(x=>!x.q)){ flash('题库数据异常，无法恢复'); clearSession(); return; }
+  items.forEach(it=>{ if(Q[it.qi]&&Q[it.qi].bank==='研发工具') it.must=true; });
+  S={mode:'mock', title:sess.title, items, pos:0, timerEnd:Date.now()+sess.remain*1000, startTs:sess.startTs, checked:false, weights:sess.weights, pass:sess.pass};
+  clearInterval(timerInt); timerInt=null;
+  renderExam(); view('exam'); startTimer();
+  flash('已恢复模拟考试，剩余 '+fmtClock(sess.remain));
+}
+function discardMock(){ clearSession(); renderHome(); flash('已放弃该场模拟考试'); }
+
+/* ============ 导航 ============ */
+document.addEventListener('click',e=>{
+  const nav=e.target.closest('[data-nav]');
+  if(nav){ const n=nav.dataset.nav; if(n==='home'){renderHome();view('home');} else if(n==='errors'){renderErrors();} else if(n==='history'){renderHistory();} }
+});
+window.addEventListener('beforeunload',()=>{ if(S&&S.mode==='mock') saveSession(); });
+
+/* ============ 启动 ============ */
+renderHome();
+view('home');
+</script>
+<div id="flash" class="flash"></div>
+</body>
+</html>
